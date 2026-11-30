@@ -2,9 +2,10 @@ name: Build Gearset Inspector
 on:
   push:
     branches: [main]
+    paths-ignore: ['repo.json', 'latest.zip']
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   build:
     runs-on: windows-latest
@@ -34,3 +35,26 @@ jobs:
           name: gearset-inspector
           path: latest.zip
           if-no-files-found: error
+      - name: Publish verified build package and manifest
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive latest.zip -DestinationPath "$env:RUNNER_TEMP/plugin-package" -Force
+          $manifest = Get-ChildItem "$env:RUNNER_TEMP/plugin-package" -Filter GearsetInspector.json -Recurse | Select-Object -First 1
+          if (-not $manifest) { throw 'Plugin manifest missing' }
+          $entry = Get-Content $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable
+          $url = "https://raw.githubusercontent.com/$env:GITHUB_REPOSITORY/main/latest.zip"
+          $entry['DownloadLinkInstall'] = $url
+          $entry['DownloadLinkUpdate'] = $url
+          $entry['DownloadLinkTesting'] = $url
+          $entry['RepoUrl'] = "https://github.com/$env:GITHUB_REPOSITORY"
+          $entry['LastUpdate'] = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $entry['IsHide'] = $false
+          ConvertTo-Json -InputObject @($entry) -Depth 20 | Set-Content repo.json -Encoding utf8
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -f latest.zip repo.json
+          git commit -m 'Publish Gearset Inspector build'
+          if ($LASTEXITCODE -ne 0) { throw 'Commit failed' }
+          git push origin HEAD:main
+          if ($LASTEXITCODE -ne 0) { throw 'Push failed' }
