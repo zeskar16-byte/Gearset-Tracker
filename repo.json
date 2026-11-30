@@ -1,0 +1,23 @@
+[
+  {
+    "Author": "Gearset Inspector",
+    "Name": "Gearset Inspector",
+    "InternalName": "GearsetInspector",
+    "AssemblyVersion": "1.0.0.0",
+    "Description": "Displays gearset numbers and names beside Armoury Chest item tooltips.",
+    "ApplicableVersion": "any",
+    "RepoUrl": "https://github.com/zeskar16-byte/Gearset-Tracker",
+    "DalamudApiLevel": 15,
+    "LoadRequiredState": 0,
+    "LoadSync": false,
+    "CanUnloadAsync": false,
+    "LoadPriority": 0,
+    "Punchline": "See which saved gearsets reference your equipment.",
+    "AcceptsFeedback": true,
+    "DownloadLinkInstall": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
+    "DownloadLinkUpdate": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
+    "DownloadLinkTesting": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
+    "LastUpdate": 1796079688,
+    "IsHide": false
+  }
+]
