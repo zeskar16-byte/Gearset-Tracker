@@ -1,0 +1,12 @@
+<Project Sdk="Dalamud.NET.Sdk/15.0.0">
+  <PropertyGroup>
+    <Version>1.0.0.0</Version>
+    <Author>Gearset Inspector</Author>
+    <Name>Gearset Inspector</Name>
+    <Punchline>See which saved gearsets reference your equipment.</Punchline>
+    <Description>Displays gearset numbers and names beside Armoury Chest item tooltips.</Description>
+    <RepoUrl>https://github.com/zeskar16-byte/Gearset-Tracker</RepoUrl>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
