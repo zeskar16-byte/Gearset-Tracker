@@ -1,0 +1,28 @@
+name: Build Gearset Inspector
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '9.0.x'
+      - name: Build plugin
+        run: dotnet build GearsetInspector.csproj --configuration Release
+      - name: Find plugin package
+        shell: pwsh
+        run: |
+          $zips = Get-ChildItem -Path . -Filter latest.zip -Recurse | Where-Object { $_.FullName -match 'bin' }
+          if (-not $zips) { throw "No latest.zip generated; inspect build output" }
+          Copy-Item $zips[0].FullName "$env:GITHUB_WORKSPACE\latest.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gearset-inspector
+          path: latest.zip
+          if-no-files-found: error
