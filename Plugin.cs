@@ -31,6 +31,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly List<string> consolidation = new();
     private readonly List<(uint Old,uint Keep,string Text)> swaps = new();
     private (uint Old,uint Keep,string Text)? pending, requested;
+    private readonly Dictionary<uint,uint> highest = new();
+    private readonly Dictionary<uint,bool> selectHighest = new();
     private string swapStatus = "";
     private readonly string[] fights = {"UCOB", "UWU", "TEA", "DSR", "TOP", "FRU", "DMU"};
     private readonly int[] sync = {345,375,475,605,635,735,0};
@@ -138,7 +140,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void DrawSettings()
     {
         if (!settingsOpen) return;
-        ImGui.SetNextWindowSize(new Vector2(760, 620), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(1000, 680), ImGuiCond.FirstUseEver);
         if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
         {
             ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
@@ -152,12 +154,35 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (ImGui.Button("Scan potential consolidations")) scanRequested = true;
             foreach (var result in consolidation) ImGui.TextWrapped(result);
             ImGui.TextWrapped(swapStatus);
-            for (int i = 0; i < swaps.Count; i++)
+            foreach (var group in swaps.GroupBy(s => s.Old))
             {
-                var s = swaps[i];
+                uint old = group.Key;
+                var sheet = data.GetExcelSheet<Item>();
+                var held = group.OrderByDescending(s => sheet.GetRow(s.Keep % 1000000).LevelItem.RowId).First();
+                uint best = highest.GetValueOrDefault(old, held.Keep);
+                bool useHighest = selectHighest.GetValueOrDefault(old);
+                var selected = useHighest ? group.FirstOrDefault(s => s.Keep == best) : held;
+                ImGui.PushID((int)old);
                 ImGui.Separator();
-                ImGui.TextWrapped(s.Text);
-                if (ImGui.Button($"REPLACE##{i}")) pending = s;
+                if (ImGui.BeginTable("Paths", 3))
+                {
+                    ImGui.TableNextColumn();
+                    ImGui.TextUnformatted("Candidate");
+                    DrawItemSummary(old);
+                    ImGui.TableNextColumn();
+                    if (ImGui.RadioButton("Replacement - Held", !useHighest)) selectHighest[old] = false;
+                    DrawItemSummary(held.Keep);
+                    ImGui.TableNextColumn();
+                    if (ImGui.RadioButton("Replacement - Highest iLvl", useHighest)) selectHighest[old] = true;
+                    DrawItemSummary(best);
+                    ImGui.TextWrapped(group.Any(s => s.Keep == best) ? "Held and linked" : "Not available for reassignment");
+                    ImGui.EndTable();
+                }
+                ImGui.TextWrapped(selected.Keep != 0 ? selected.Text : held.Text);
+                ImGui.BeginDisabled(selected.Keep == 0);
+                if (ImGui.Button("REPLACE", new Vector2(-1,0))) pending = selected;
+                ImGui.EndDisabled();
+                ImGui.PopID();
             }
             if (pending is { } choice)
             {
@@ -176,6 +201,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     {
         consolidation.Clear();
         swaps.Clear();
+        highest.Clear();
+        selectHighest.Clear();
         pending = null;
         try
         {
@@ -218,6 +245,20 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 var uses = sets.Where(s => s.Ids.Contains(old)).ToArray();
                 if (uses.Any(s => s.Fight < 0 || sync[s.Fight] <= 0)) continue;
                 var a = sheet.GetRow(old % 1000000);
+                var keys = Enumerable.Range(0,a.BaseParam.Count).Select(j => a.BaseParam[j].RowId).Where(x => x != 0).ToHashSet();
+                uint best = 0;
+                uint bestLevel = 0;
+                foreach (var candidate in sheet)
+                {
+                    if (candidate.RowId == a.RowId || candidate.EquipSlotCategory.RowId != a.EquipSlotCategory.RowId || candidate.ClassJobCategory.RowId != a.ClassJobCategory.RowId) continue;
+                    if (candidate.LevelEquip > a.LevelEquip || candidate.LevelItem.RowId < a.LevelItem.RowId || candidate.LevelItem.RowId <= bestLevel) continue;
+                    if (!uses.All(s => candidate.LevelItem.RowId > sync[s.Fight])) continue;
+                    if (!keys.SetEquals(Enumerable.Range(0,candidate.BaseParam.Count).Select(j => candidate.BaseParam[j].RowId).Where(x => x != 0))) continue;
+                    if (uses.Any(s => s.Ids.Contains(candidate.RowId) || s.Ids.Contains(candidate.RowId + 1000000))) continue;
+                    best = candidate.RowId;
+                    bestLevel = candidate.LevelItem.RowId;
+                }
+                if (best != 0) highest[old] = owned.ContainsKey(best + 1000000) ? best + 1000000 : best;
                 foreach (uint keep in eligible)
                 {
                     if (keep == old || owned[keep] != 1 || uses.Any(s => s.Ids.Contains(keep))) continue;
@@ -239,6 +280,24 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (swaps.Count == 0) consolidation.Add("No candidates under the conservative preliminary filters.");
         }
         catch (Exception ex) { consolidation.Add("Scan failed: " + ex.Message); log.Error(ex, "Consolidation scan failed"); }
+    }
+
+    private void DrawItemSummary(uint id)
+    {
+        var row = data.GetExcelSheet<Item>().GetRow(id % 1000000);
+        ImGui.TextWrapped(row.Name.ToString());
+        ImGui.TextUnformatted($"i{row.LevelItem.RowId}");
+        var stats = new (uint Id,string Name,Vector4 Color)[] {
+            (27,"CRT",new Vector4(1,.3f,.3f,1)), (44,"DET",new Vector4(.3f,.65f,1,1)),
+            (22,"DH",new Vector4(1,.75f,.2f,1)), (45,"SkS",Vector4.One),
+            (46,"SpS",Vector4.One), (19,"TEN",Vector4.One), (6,"PIE",Vector4.One)};
+        foreach (var stat in stats)
+        {
+            int value = 0;
+            for (int j=0;j<row.BaseParam.Count;j++) if (row.BaseParam[j].RowId == stat.Id) value += row.BaseParamValue[j];
+            if (id >= 1000000) for (int j=0;j<row.BaseParamSpecial.Count;j++) if (row.BaseParamSpecial[j].RowId == stat.Id) value += row.BaseParamValueSpecial[j];
+            if (value > 0) ImGui.TextColored(stat.Color, $"{stat.Name} {value} (raw)");
+        }
     }
 
     private void ApplySwap(uint old, uint keep, string expected)
