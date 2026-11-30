@@ -13,6 +13,14 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '9.0.x'
+      - name: Download Dalamud build dependencies
+        shell: pwsh
+        run: |
+          $target = Join-Path $env:APPDATA 'XIVLauncher/addon/Hooks/dev'
+          New-Item -ItemType Directory -Force -Path $target | Out-Null
+          Invoke-WebRequest 'https://goatcorp.github.io/dalamud-distrib/latest.zip' -OutFile "$env:RUNNER_TEMP/dalamud.zip"
+          Expand-Archive "$env:RUNNER_TEMP/dalamud.zip" -DestinationPath $target -Force
+          if (-not (Test-Path "$target/Dalamud.dll")) { throw "Dalamud.dll missing from distribution" }
       - name: Build plugin
         run: dotnet build GearsetInspector.csproj --configuration Release
       - name: Find plugin package
