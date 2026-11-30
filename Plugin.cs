@@ -179,8 +179,14 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     ImGui.EndTable();
                 }
                 ImGui.TextWrapped(selected.Keep != 0 ? selected.Text : held.Text);
-                ImGui.BeginDisabled(selected.Keep == 0);
-                if (ImGui.Button("REPLACE", new Vector2(-1,0))) pending = selected;
+                ImGui.BeginDisabled(selected.Keep == 0 || requested.HasValue);
+                if (ImGui.Button("REPLACE", new Vector2(-1,0)))
+                {
+                    requested = selected;
+                    pending = null;
+                    swapStatus = "Replacement queued: " + selected.Text;
+                }
+                if (swapStatus.Length > 0) ImGui.TextWrapped(swapStatus);
                 ImGui.EndDisabled();
                 ImGui.PopID();
             }
@@ -357,7 +363,13 @@ public sealed unsafe class Plugin : IDalamudPlugin
             }
             module->HasChanges = true;
             module->SaveFile(true);
-            swapStatus = $"Updated {targets.Count} saved slots. Backup: {path}. Verify by equipping each affected set.";
+            foreach (var target in targets)
+            {
+                var saved = module->GetGearset(target.Set);
+                if (saved == null || saved->Items[target.Slot].ItemId != keep)
+                    throw new InvalidOperationException("Saved slot readback did not match replacement.");
+            }
+            swapStatus = $"Updated and read back {targets.Count} saved slots; save requested. Backup: {path}. Verify by equipping each affected set.";
             ScanConsolidation();
         }
         catch (Exception ex) { swapStatus = "Replacement error: " + ex.Message; log.Error(ex, "Replacement failed"); }
