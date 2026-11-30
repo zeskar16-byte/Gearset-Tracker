@@ -29,6 +29,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly IDataManager data;
     private bool settingsOpen, exportRequested, scanRequested;
     private readonly List<string> consolidation = new();
+    private readonly List<(uint Old,uint Keep,string Text)> swaps = new();
+    private (uint Old,uint Keep,string Text)? pending, requested;
+    private string swapStatus = "";
     private readonly string[] fights = {"UCOB", "UWU", "TEA", "DSR", "TOP", "FRU", "DMU"};
     private readonly int[] sync = {345,375,475,605,635,735,0};
     private bool tooltips = true;
@@ -58,6 +61,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        if (requested is { } change) { requested = null; ApplySwap(change.Old, change.Keep, change.Text); }
         if (scanRequested) { scanRequested = false; ScanConsolidation(); }
         if (exportRequested) { exportRequested = false; ExportCsv(); }
         matches = null;
@@ -142,11 +146,28 @@ public sealed unsafe class Plugin : IDalamudPlugin
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
             ImGui.Separator();
-            ImGui.TextUnformatted("Ultimate Consolidation (experimental, read-only)");
+            ImGui.TextUnformatted("Ultimate Consolidation (experimental single replacement)");
             ImGui.TextWrapped("Item level sync profiles; DMU disabled until configured. Per-stat caps are not yet verified. Results are candidates, not safe-to-discard advice.");
             for (int i = 0; i < fights.Length; i++) { ImGui.SetNextItemWidth(100); ImGui.InputInt(fights[i] + " item level sync", ref sync[i]); }
             if (ImGui.Button("Scan potential consolidations")) scanRequested = true;
-            foreach (var result in consolidation) { ImGui.Separator(); ImGui.TextWrapped(result); }
+            foreach (var result in consolidation) ImGui.TextWrapped(result);
+            ImGui.TextWrapped(swapStatus);
+            for (int i = 0; i < swaps.Count; i++)
+            {
+                var s = swaps[i];
+                ImGui.Separator();
+                ImGui.TextWrapped(s.Text);
+                if (ImGui.Button($"REPLACE##{i}")) pending = s;
+            }
+            if (pending is { } choice)
+            {
+                ImGui.Separator();
+                ImGui.TextWrapped("Warning: this changes saved gearsets. Synced stats are NOT verified. " + choice.Text);
+                if (ImGui.Button("Confirm single replacement")) { requested = choice; pending = null; }
+                ImGui.SameLine();
+                if (ImGui.Button("Cancel replacement")) pending = null;
+            }
+            ImGui.TextDisabled("REPLACE ALL disabled in this test release.");
         }
         ImGui.End();
     }
@@ -154,6 +175,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void ScanConsolidation()
     {
         consolidation.Clear();
+        swaps.Clear();
+        pending = null;
         try
         {
             if (!client.IsLoggedIn) throw new InvalidOperationException("Log in first.");
@@ -210,12 +233,75 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     if (keep >= 1000000) for (int j = 0; j < b.BaseParamSpecial.Count; j++) if (b.BaseParamSpecial[j].RowId != 0) pb[b.BaseParamSpecial[j].RowId] = pb.GetValueOrDefault(b.BaseParamSpecial[j].RowId) + b.BaseParamValueSpecial[j];
                     if (!pa.Keys.ToHashSet().SetEquals(pb.Keys)) continue;
                     string delta = string.Join(", ", new (uint Id,string Name)[]{(27,"Crit"),(44,"Det"),(22,"DH"),(45,"SkS"),(46,"SpS"),(19,"Ten"),(6,"Piety")}.Select(x => $"{x.Name} {pb.GetValueOrDefault(x.Id)-pa.GetValueOrDefault(x.Id):+0;-0;0}"));
-                    consolidation.Add($"Candidate: keep {b.Name} (i{b.LevelItem.RowId}), replace {a.Name} (i{a.LevelItem.RowId}). Affected: {string.Join(", ", uses.Select(s => s.Name))}. Raw stat differences before sync: {delta}. Both items sync down; materia ignored. Verify actual synced stats and equip restrictions before replacing.");
+                    swaps.Add((old, keep, $"Candidate: keep {b.Name} (i{b.LevelItem.RowId}), replace {a.Name} (i{a.LevelItem.RowId}). Affected: {string.Join(", ", uses.Select(s => s.Name))}. Raw stat differences before sync: {delta}. Both items sync down; materia ignored. Verify actual synced stats and equip restrictions before replacing."));
                 }
             }
-            if (consolidation.Count == 1) consolidation.Add("No candidates under the conservative preliminary filters.");
+            if (swaps.Count == 0) consolidation.Add("No candidates under the conservative preliminary filters.");
         }
         catch (Exception ex) { consolidation.Add("Scan failed: " + ex.Message); log.Error(ex, "Consolidation scan failed"); }
+    }
+
+    private void ApplySwap(uint old, uint keep, string expected)
+    {
+        try
+        {
+            if (!client.IsLoggedIn) throw new InvalidOperationException("Log in first.");
+            ScanConsolidation();
+            if (!swaps.Any(s => s.Old == old && s.Keep == keep && s.Text == expected)) throw new InvalidOperationException("Recommendation changed; review a fresh scan.");
+            var module = RaptureGearsetModule.Instance();
+            if (module == null) throw new InvalidOperationException("Gearsets unavailable.");
+            var targets = new List<(int Set,int Slot)>();
+            RaptureGearsetModule.GearsetItem replacement = default;
+            bool found = false;
+            int sourceSlot = -1;
+            for (int i = 0; i < 100; i++)
+            {
+                if (!module->IsValidGearset(i)) continue;
+                var set = module->GetGearset(i);
+                if (set == null || (set->Flags & RaptureGearsetModule.GearsetFlag.Exists) == 0) continue;
+                for (int j = 0; j < set->Items.Length; j++)
+                {
+                    var item = set->Items[j];
+                    if (item.ItemId == old) targets.Add((i,j));
+                    if (item.ItemId == keep)
+                    {
+                        if (!found) { replacement = item; sourceSlot = j; found = true; }
+                        else if (!item.Materia.SequenceEqual(replacement.Materia) || !item.MateriaGrades.SequenceEqual(replacement.MateriaGrades)) throw new InvalidOperationException("Replacement gearset melds disagree.");
+                    }
+                }
+            }
+            if (!found || targets.Count == 0) throw new InvalidOperationException("Gearset assignments changed.");
+            int current = module->CurrentGearsetIndex;
+            if (targets.Any(t => t.Set == current)) throw new InvalidOperationException("Switch away from the affected gearset before replacing.");
+            if (targets.Any(t => t.Slot != sourceSlot)) throw new InvalidOperationException("Different saved equipment slots; cross-slot replacements disabled for testing.");
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "GearsetInspector");
+            Directory.CreateDirectory(dir);
+            var path = Path.Combine(dir, $"GearsetBackup-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bin");
+            using (var stream = File.Create(path))
+            using (var writer = new BinaryWriter(stream))
+            {
+                writer.Write(module->CharacterContentId);
+                writer.Write(targets.Count);
+                foreach (var target in targets)
+                {
+                    var set = module->GetGearset(target.Set);
+                    writer.Write(target.Set);
+                    writer.Write(target.Slot);
+                    writer.Write(new ReadOnlySpan<byte>(set, sizeof(RaptureGearsetModule.GearsetEntry)));
+                }
+                stream.Flush(true);
+            }
+            foreach (var target in targets)
+            {
+                var set = module->GetGearset(target.Set);
+                set->Items[target.Slot] = replacement;
+            }
+            module->HasChanges = true;
+            module->SaveFile(true);
+            swapStatus = $"Updated {targets.Count} saved slots. Backup: {path}. Verify by equipping each affected set.";
+            ScanConsolidation();
+        }
+        catch (Exception ex) { swapStatus = "Replacement error: " + ex.Message; log.Error(ex, "Replacement failed"); }
     }
 
     private void ExportCsv()
