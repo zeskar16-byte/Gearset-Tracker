@@ -134,7 +134,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
         {
             ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
-            ImGui.TextWrapped("Export one CSV with 11 Armoury Chest category sections. Includes unassigned items. Duplicate item IDs may share matches.");
+            ImGui.TextWrapped("Export linked Armoury Chest and equipped gear, plus Stats. Duplicate item IDs may share matches. Stats include nominal materia bonuses (before caps).");
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
         }
@@ -172,25 +172,59 @@ public sealed unsafe class Plugin : IDalamudPlugin
             var csv = new StringBuilder();
             void Row(IEnumerable<string> cells) => csv.AppendLine(string.Join(",", cells.Select(CsvCell)));
             var header = new[] {"Category", "Item name", "Armoury slot", "Item ID", "HQ", "Item level", "Total references"}.Concat(sets.Select(s => s.Name)).ToArray();
+            var stats = new List<string[]>();
+            var equipped = inventory->GetInventoryContainer(InventoryType.EquippedItems);
+            if (equipped == null || !equipped->IsLoaded) throw new InvalidOperationException("Equipped inventory unavailable.");
+            int[][] equippedSlots = { new[]{0}, new[]{1}, new[]{2}, new[]{3}, new[]{4}, new[]{6}, new[]{7}, new[]{8}, new[]{9}, new[]{10}, new[]{11,12} };
+            int categoryIndex = -1;
             foreach (var category in categories)
             {
+                categoryIndex++;
                 Row(new[] { "=== " + category.Name + " ===" }.Concat(Enumerable.Repeat("", header.Length - 1)));
                 Row(header);
                 var container = inventory->GetInventoryContainer(category.Type);
                 if (container == null || !container->IsLoaded) throw new InvalidOperationException("Armoury Chest data unavailable: " + category.Name);
-                for (int i = 0; i < container->Size; i++)
+                foreach (var location in Enumerable.Range(0, container->Size).Select(i => (Slot:i, Equipped:false)).Concat(equippedSlots[categoryIndex].Select(i => (Slot:i, Equipped:true))))
                 {
-                    var item = container->GetInventorySlot(i);
+                    int i = location.Slot;
+                    var item = location.Equipped ? equipped->GetInventorySlot(i) : container->GetInventorySlot(i);
                     if (item == null || item->ItemId == 0) continue;
                     uint id = item->ItemId;
                     bool hq = (item->Flags & InventoryItem.ItemFlags.HighQuality) != 0;
                     uint key = id + (hq ? 1000000u : 0u);
                     var row = sheet.GetRow(id);
                     var marks = sets.Select(s => s.Ids.Contains(key) ? "1" : "0").ToArray();
-                    Row(new[] {category.Name, row.Name.ToString(), (i+1).ToString(), id.ToString(), hq ? "Yes" : "No", row.LevelItem.RowId.ToString(), marks.Count(m => m == "1").ToString()}.Concat(marks));
+                    if (!marks.Contains("1")) continue;
+                    var values = new int[6];
+                    uint[] statIds = {27, 44, 22, 45, 46, 19};
+                    for (int j = 0; j < row.BaseParam.Count; j++)
+                    {
+                        int k = Array.IndexOf(statIds, row.BaseParam[j].RowId);
+                        if (k >= 0) values[k] += row.BaseParamValue[j];
+                    }
+                    if (hq) for (int j = 0; j < row.BaseParamSpecial.Count; j++)
+                    {
+                        int k = Array.IndexOf(statIds, row.BaseParamSpecial[j].RowId);
+                        if (k >= 0) values[k] += row.BaseParamValueSpecial[j];
+                    }
+                    var materiaSheet = data.GetExcelSheet<Materia>();
+                    for (int j = 0; j < 5; j++)
+                    {
+                        if (item->Materia[j] == 0) continue;
+                        var materia = materiaSheet.GetRow(item->Materia[j]);
+                        int k = Array.IndexOf(statIds, materia.BaseParam.RowId);
+                        int grade = item->MateriaGrades[j];
+                        if (k >= 0 && grade < materia.Value.Count) values[k] += materia.Value[grade];
+                    }
+                    stats.Add(new[]{row.Name.ToString(), category.Name}.Concat(values.Select(v => v.ToString())).ToArray());
+                    Row(new[] {category.Name, row.Name.ToString(), (location.Equipped ? "Equipped " : "Armoury ") + (i+1).ToString(), id.ToString(), hq ? "Yes" : "No", row.LevelItem.RowId.ToString(), marks.Count(m => m == "1").ToString()}.Concat(marks));
                 }
                 Row(Enumerable.Repeat("", header.Length));
             }
+            Row(new[]{"=== Stats ==="});
+            Row(new[]{"Item name", "Category", "Critical Hit Rate", "Determination", "Direct Hit", "Skill Speed", "Spell Speed", "Tenacity"});
+            foreach (var stat in stats) Row(stat);
+            Row(new[]{"Note: materia bonuses are nominal, before item stat caps; duplicate item IDs may share matches."});
             var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "GearsetInspector");
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, $"Armoury-{DateTime.Now:yyyyMMdd-HHmmss-fff}.csv");
