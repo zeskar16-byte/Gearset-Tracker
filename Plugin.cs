@@ -27,7 +27,10 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private bool failed;
     private readonly ICommandManager commands;
     private readonly IDataManager data;
-    private bool settingsOpen, exportRequested;
+    private bool settingsOpen, exportRequested, scanRequested;
+    private readonly List<string> consolidation = new();
+    private readonly string[] fights = {"UCOB", "UWU", "TEA", "DSR", "TOP", "FRU", "DMU"};
+    private readonly int[] sync = {345,375,475,605,635,735,0};
     private bool tooltips = true;
     private string exportStatus = "";
 
@@ -55,6 +58,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        if (scanRequested) { scanRequested = false; ScanConsolidation(); }
         if (exportRequested) { exportRequested = false; ExportCsv(); }
         matches = null;
         if (!tooltips || failed || !client.IsLoggedIn || gui.GameUiHidden ||
@@ -130,15 +134,88 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void DrawSettings()
     {
         if (!settingsOpen) return;
-        ImGui.SetNextWindowSize(new Vector2(540, 220), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(760, 620), ImGuiCond.FirstUseEver);
         if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
         {
             ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
             ImGui.TextWrapped("Export linked Armoury Chest and equipped gear, plus Stats. Duplicate item IDs may share matches. Stats include nominal materia bonuses (before caps).");
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
+            ImGui.Separator();
+            ImGui.TextUnformatted("Ultimate Consolidation (experimental, read-only)");
+            ImGui.TextWrapped("Item level sync profiles; DMU disabled until configured. Per-stat caps are not yet verified. Results are candidates, not safe-to-discard advice.");
+            for (int i = 0; i < fights.Length; i++) { ImGui.SetNextItemWidth(100); ImGui.InputInt(fights[i] + " item level sync", ref sync[i]); }
+            if (ImGui.Button("Scan potential consolidations")) scanRequested = true;
+            foreach (var result in consolidation) { ImGui.Separator(); ImGui.TextWrapped(result); }
         }
         ImGui.End();
+    }
+
+    private void ScanConsolidation()
+    {
+        consolidation.Clear();
+        try
+        {
+            if (!client.IsLoggedIn) throw new InvalidOperationException("Log in first.");
+            var module = RaptureGearsetModule.Instance();
+            var inventory = InventoryManager.Instance();
+            if (module == null || inventory == null) throw new InvalidOperationException("Gear data unavailable.");
+            var sets = new List<(string Name, int Fight, HashSet<uint> Ids)>();
+            for (int i = 0; i < 100; i++)
+            {
+                if (!module->IsValidGearset(i)) continue;
+                var set = module->GetGearset(i);
+                if (set == null || (set->Flags & RaptureGearsetModule.GearsetFlag.Exists) == 0) continue;
+                string name = set->NameString.ToString();
+                int fight = Array.FindIndex(fights, x => System.Text.RegularExpressions.Regex.IsMatch(name, @"(?<![A-Za-z])" + x + @"(?![A-Za-z])", System.Text.RegularExpressions.RegexOptions.IgnoreCase));
+                var ids = new HashSet<uint>();
+                foreach (var item in set->Items) if (item.ItemId != 0) ids.Add(item.ItemId);
+                sets.Add(($"#{i+1:D2} {name}", fight, ids));
+            }
+            var types = new[]{InventoryType.ArmoryMainHand,InventoryType.ArmoryOffHand,InventoryType.ArmoryHead,InventoryType.ArmoryBody,InventoryType.ArmoryHands,InventoryType.ArmoryLegs,InventoryType.ArmoryFeets,InventoryType.ArmoryEar,InventoryType.ArmoryNeck,InventoryType.ArmoryWrist,InventoryType.ArmoryRings,InventoryType.EquippedItems};
+            var owned = new Dictionary<uint,int>();
+            foreach (var type in types)
+            {
+                var container = inventory->GetInventoryContainer(type);
+                if (container == null || !container->IsLoaded) throw new InvalidOperationException("Inventory not loaded.");
+                for (int i = 0; i < container->Size; i++)
+                {
+                    var item = container->GetInventorySlot(i);
+                    if (item == null || item->ItemId == 0) continue;
+                    uint key = item->ItemId + ((item->Flags & InventoryItem.ItemFlags.HighQuality) != 0 ? 1000000u : 0u);
+                    owned[key] = owned.GetValueOrDefault(key) + 1;
+                }
+            }
+            var sheet = data.GetExcelSheet<Item>();
+            var eligible = owned.Keys.Where(k => sets.Any(s => s.Fight >= 0 && s.Ids.Contains(k))).ToArray();
+            consolidation.Add($"Detected {sets.Count(s => s.Fight >= 0)} Ultimate gearsets and {eligible.Length} linked item IDs.");
+            foreach (uint old in eligible)
+            {
+                if (owned[old] != 1) continue;
+                var uses = sets.Where(s => s.Ids.Contains(old)).ToArray();
+                if (uses.Any(s => s.Fight < 0 || sync[s.Fight] <= 0)) continue;
+                var a = sheet.GetRow(old % 1000000);
+                foreach (uint keep in eligible)
+                {
+                    if (keep == old || owned[keep] != 1 || uses.Any(s => s.Ids.Contains(keep))) continue;
+                    var b = sheet.GetRow(keep % 1000000);
+                    if (a.EquipSlotCategory.RowId != b.EquipSlotCategory.RowId || a.ClassJobCategory.RowId != b.ClassJobCategory.RowId) continue;
+                    if (b.LevelEquip > a.LevelEquip || b.LevelItem.RowId < a.LevelItem.RowId) continue;
+                    if (!uses.All(s => a.LevelItem.RowId > sync[s.Fight] && b.LevelItem.RowId > sync[s.Fight])) continue;
+                    var pa = new Dictionary<uint,int>();
+                    var pb = new Dictionary<uint,int>();
+                    for (int j = 0; j < a.BaseParam.Count; j++) if (a.BaseParam[j].RowId != 0) pa[a.BaseParam[j].RowId] = a.BaseParamValue[j];
+                    for (int j = 0; j < b.BaseParam.Count; j++) if (b.BaseParam[j].RowId != 0) pb[b.BaseParam[j].RowId] = b.BaseParamValue[j];
+                    if (old >= 1000000) for (int j = 0; j < a.BaseParamSpecial.Count; j++) if (a.BaseParamSpecial[j].RowId != 0) pa[a.BaseParamSpecial[j].RowId] = pa.GetValueOrDefault(a.BaseParamSpecial[j].RowId) + a.BaseParamValueSpecial[j];
+                    if (keep >= 1000000) for (int j = 0; j < b.BaseParamSpecial.Count; j++) if (b.BaseParamSpecial[j].RowId != 0) pb[b.BaseParamSpecial[j].RowId] = pb.GetValueOrDefault(b.BaseParamSpecial[j].RowId) + b.BaseParamValueSpecial[j];
+                    if (!pa.Keys.ToHashSet().SetEquals(pb.Keys)) continue;
+                    string delta = string.Join(", ", new (uint Id,string Name)[]{(27,"Crit"),(44,"Det"),(22,"DH"),(45,"SkS"),(46,"SpS"),(19,"Ten"),(6,"Piety")}.Select(x => $"{x.Name} {pb.GetValueOrDefault(x.Id)-pa.GetValueOrDefault(x.Id):+0;-0;0}"));
+                    consolidation.Add($"Candidate: keep {b.Name} (i{b.LevelItem.RowId}), replace {a.Name} (i{a.LevelItem.RowId}). Affected: {string.Join(", ", uses.Select(s => s.Name))}. Raw stat differences before sync: {delta}. Both items sync down; materia ignored. Verify actual synced stats and equip restrictions before replacing.");
+                }
+            }
+            if (consolidation.Count == 1) consolidation.Add("No candidates under the conservative preliminary filters.");
+        }
+        catch (Exception ex) { consolidation.Add("Scan failed: " + ex.Message); log.Error(ex, "Consolidation scan failed"); }
     }
 
     private void ExportCsv()
