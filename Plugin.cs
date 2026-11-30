@@ -1,6 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.IO;
+using System.Text;
+using System.Linq;
+using Dalamud.Game.Command;
+using FFXIVClientStructs.FFXIV.Client.Game;
+using Lumina.Excel.Sheets;
 using Dalamud.Bindings.ImGui;
 using Dalamud.Plugin;
 using Dalamud.Plugin.Services;
@@ -19,15 +25,24 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private string[]? matches;
     private ulong snapshotId;
     private bool failed;
+    private readonly ICommandManager commands;
+    private readonly IDataManager data;
+    private bool settingsOpen, exportRequested;
+    private bool tooltips = true;
+    private string exportStatus = "";
 
     public Plugin(IDalamudPluginInterface pi, IGameGui gui, IClientState client,
-        IFramework framework, IPluginLog log)
+        IFramework framework, IPluginLog log, ICommandManager commands, IDataManager data)
     {
         this.pi = pi;
         this.gui = gui;
         this.client = client;
         this.framework = framework;
         this.log = log;
+        this.commands = commands;
+        this.data = data;
+        commands.AddHandler("/gsi", new CommandInfo((_, _) => settingsOpen = true) { HelpMessage = "Open Gearset Inspector settings and CSV export." });
+        pi.UiBuilder.OpenConfigUi += OpenSettings;
         framework.Update += Update;
         pi.UiBuilder.Draw += Draw;
     }
@@ -40,8 +55,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
+        if (exportRequested) { exportRequested = false; ExportCsv(); }
         matches = null;
-        if (failed || !client.IsLoggedIn || gui.GameUiHidden ||
+        if (!tooltips || failed || !client.IsLoggedIn || gui.GameUiHidden ||
             !Visible("ArmouryBoard") || !Visible("ItemDetail")) return;
         var id = gui.HoveredItem;
         if (id == 0 || id > uint.MaxValue) return;
@@ -74,6 +90,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void Draw()
     {
+        DrawSettings();
         var rows = matches;
         if (rows == null || snapshotId != gui.HoveredItem || gui.GameUiHidden) return;
         var tip = gui.GetAddonByName<AtkUnitBase>("ItemDetail");
@@ -108,8 +125,91 @@ public sealed unsafe class Plugin : IDalamudPlugin
         ImGui.End();
     }
 
+    private void OpenSettings() => settingsOpen = true;
+
+    private void DrawSettings()
+    {
+        if (!settingsOpen) return;
+        ImGui.SetNextWindowSize(new Vector2(540, 220), ImGuiCond.FirstUseEver);
+        if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
+        {
+            ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
+            ImGui.TextWrapped("Export one CSV with 11 Armoury Chest category sections. Includes unassigned items. Duplicate item IDs may share matches.");
+            if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
+            ImGui.TextWrapped(exportStatus);
+        }
+        ImGui.End();
+    }
+
+    private void ExportCsv()
+    {
+        try
+        {
+            if (!client.IsLoggedIn) throw new InvalidOperationException("Log in before exporting.");
+            var inventory = InventoryManager.Instance();
+            var module = RaptureGearsetModule.Instance();
+            if (inventory == null || module == null) throw new InvalidOperationException("Inventory unavailable.");
+            var sets = new List<(string Name, HashSet<uint> Ids)>();
+            for (int i = 0; i < 100; i++)
+            {
+                if (!module->IsValidGearset(i)) continue;
+                var set = module->GetGearset(i);
+                if (set == null || (set->Flags & RaptureGearsetModule.GearsetFlag.Exists) == 0) continue;
+                var ids = new HashSet<uint>();
+                foreach (var item in set->Items) ids.Add(item.ItemId);
+                sets.Add(($"#{i + 1:D2} — {set->NameString}", ids));
+            }
+            var categories = new (string Name, InventoryType Type)[] {
+                ("Weapon (Primary)", InventoryType.ArmoryMainHand),
+                ("Weapon (Secondary)", InventoryType.ArmoryOffHand),
+                ("Hat", InventoryType.ArmoryHead), ("Body", InventoryType.ArmoryBody),
+                ("Gloves", InventoryType.ArmoryHands), ("Pants", InventoryType.ArmoryLegs),
+                ("Boots", InventoryType.ArmoryFeets), ("Earrings", InventoryType.ArmoryEar),
+                ("Necklace", InventoryType.ArmoryNeck), ("Wrist", InventoryType.ArmoryWrist),
+                ("Rings", InventoryType.ArmoryRings)
+            };
+            var sheet = data.GetExcelSheet<Item>();
+            var csv = new StringBuilder();
+            void Row(IEnumerable<string> cells) => csv.AppendLine(string.Join(",", cells.Select(CsvCell)));
+            var header = new[] {"Category", "Item name", "Armoury slot", "Item ID", "HQ", "Item level", "Total references"}.Concat(sets.Select(s => s.Name)).ToArray();
+            foreach (var category in categories)
+            {
+                Row(new[] { "=== " + category.Name + " ===" }.Concat(Enumerable.Repeat("", header.Length - 1)));
+                Row(header);
+                var container = inventory->GetInventoryContainer(category.Type);
+                if (container == null || !container->IsLoaded) throw new InvalidOperationException("Armoury Chest data unavailable: " + category.Name);
+                for (int i = 0; i < container->Size; i++)
+                {
+                    var item = container->GetInventorySlot(i);
+                    if (item == null || item->ItemId == 0) continue;
+                    uint id = item->ItemId;
+                    bool hq = (item->Flags & InventoryItem.ItemFlags.HighQuality) != 0;
+                    uint key = id + (hq ? 1000000u : 0u);
+                    var row = sheet.GetRow(id);
+                    var marks = sets.Select(s => s.Ids.Contains(key) ? "1" : "0").ToArray();
+                    Row(new[] {category.Name, row.Name.ToString(), (i+1).ToString(), id.ToString(), hq ? "Yes" : "No", row.LevelItem.RowId.ToString(), marks.Count(m => m == "1").ToString()}.Concat(marks));
+                }
+                Row(Enumerable.Repeat("", header.Length));
+            }
+            var directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "GearsetInspector");
+            Directory.CreateDirectory(directory);
+            var path = Path.Combine(directory, $"Armoury-{DateTime.Now:yyyyMMdd-HHmmss-fff}.csv");
+            File.WriteAllText(path, csv.ToString(), new UTF8Encoding(true));
+            exportStatus = "Export saved: " + path;
+        }
+        catch (Exception ex) { exportStatus = "Export failed: " + ex.Message; log.Error(ex, "CSV export failed"); }
+    }
+
+    private static string CsvCell(string value)
+    {
+        if (value.Length > 0 && "=+-@\t\r\n".Contains(value[0])) value = "'" + value;
+        return "\"" + value.Replace("\"", "\"\"") + "\"";
+    }
+
     public void Dispose()
     {
+        commands.RemoveHandler("/gsi");
+        pi.UiBuilder.OpenConfigUi -= OpenSettings;
         framework.Update -= Update;
         pi.UiBuilder.Draw -= Draw;
         matches = null;
