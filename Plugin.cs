@@ -40,6 +40,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private readonly string[] fights = {"UCOB", "UWU", "TEA", "DSR", "TOP", "FRU", "DMU"};
     private readonly int[] sync = {345,375,475,605,635,735,0};
     private bool tooltips = true;
+    private bool includeUnowned = true;
+    private readonly Dictionary<uint,string> candidateUses = new();
     private string exportStatus = "";
 
     public Plugin(IDalamudPluginInterface pi, IGameGui gui, IClientState client,
@@ -75,9 +77,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
             bulkRequested = null;
             int succeeded = 0;
             var failures = new List<string>();
-            foreach (var change in batch) {
-                if (ApplySwap(change.Old, change.Keep, change.Text)) succeeded++;
-                else { failures.Add(ItemName(change.Old) + ": " + swapStatus); break; }
+            foreach (var bulkChange in batch) {
+                if (ApplySwap(bulkChange.Old, bulkChange.Keep, bulkChange.Text)) succeeded++;
+                else { failures.Add(ItemName(bulkChange.Old) + ": " + swapStatus); break; }
             }
             int skipped = batch.Length - succeeded - failures.Count;
             swapStatus = $"Completed: {succeeded} | Failed: {failures.Count} | Skipped: {skipped}\n" + string.Join("\n", failures);
@@ -164,6 +166,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
         {
             ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
+            if (ImGui.Checkbox("Include unowned replacement recommendations", ref includeUnowned)) scanRequested = true;
             
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
@@ -181,11 +184,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 ImGui.OpenPopup("Confirm bulk replacement");
             }
             ImGui.EndDisabled();
-            foreach (var group in swaps.GroupBy(s => s.Old))
+            foreach (var old in candidateUses.Keys.Where(id => swaps.Any(s => s.Old == id) || (includeUnowned && highest.ContainsKey(id))))
             {
-                uint old = group.Key;
+                var group = swaps.Where(s => s.Old == old).ToArray();
                 var sheet = data.GetExcelSheet<Item>();
-                var held = group.OrderByDescending(s => sheet.GetRow(s.Keep % 1000000).LevelItem.RowId).First();
+                var held = group.OrderByDescending(s => sheet.GetRow(s.Keep % 1000000).LevelItem.RowId).FirstOrDefault();
                 uint best = highest.GetValueOrDefault(old, held.Keep);
                 bool useHighest = selectHighest.GetValueOrDefault(old);
                 var selected = useHighest ? group.FirstOrDefault(s => s.Keep == best) : held;
@@ -198,14 +201,16 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     DrawItemSummary(old);
                     ImGui.TableNextColumn();
                     if (ImGui.RadioButton("Replacement - Held", !useHighest)) selectHighest[old] = false;
-                    DrawItemSummary(held.Keep);
+                    if (held.Keep != 0) DrawItemSummary(held.Keep);
+                    else ImGui.TextWrapped("No compatible item owned");
                     ImGui.TableNextColumn();
                     if (ImGui.RadioButton("Replacement - Highest iLvl", useHighest)) selectHighest[old] = true;
-                    DrawItemSummary(best);
+                    if (best != 0) DrawItemSummary(best);
+                    else ImGui.TextDisabled("No compatible database item");
                     ImGui.TextWrapped(group.Any(s => s.Keep == best) ? "Held and linked" : "Not available for reassignment");
                     ImGui.EndTable();
                 }
-                ImGui.TextWrapped("Affected: " + held.Text);
+                ImGui.TextWrapped("Affected: " + candidateUses[old]);
                 ImGui.BeginDisabled(selected.Keep == 0 || requested.HasValue);
                 if (ImGui.Button("REPLACE", new Vector2(-1,0)))
                 {
@@ -253,6 +258,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         consolidation.Clear();
         swaps.Clear();
         highest.Clear();
+        candidateUses.Clear();
         selectHighest.Clear();
         pending = null;
         try
@@ -296,6 +302,8 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 var uses = sets.Where(s => s.Ids.Contains(old)).ToArray();
                 if (uses.Any(s => s.Fight < 0 || sync[s.Fight] <= 0)) continue;
                 var a = sheet.GetRow(old % 1000000);
+                if (!uses.All(s => a.LevelItem.RowId > sync[s.Fight])) continue;
+                candidateUses[old] = string.Join(", ", uses.Select(s => s.Name));
                 var keys = Enumerable.Range(0,a.BaseParam.Count).Select(j => a.BaseParam[j].RowId).Where(x => x != 0).ToHashSet();
                 uint best = 0;
                 uint bestLevel = 0;
@@ -327,7 +335,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     swaps.Add((old, keep, string.Join(", ", uses.Select(s => s.Name))));
                 }
             }
-            if (swaps.Count == 0) consolidation.Add("No candidates under the conservative preliminary filters.");
+            if (swaps.Count == 0 && (!includeUnowned || highest.Count == 0)) consolidation.Add("No candidates under the preliminary filters.");
         }
         catch (Exception ex) { consolidation.Add("Scan failed: " + ex.Message); log.Error(ex, "Consolidation scan failed"); }
     }
