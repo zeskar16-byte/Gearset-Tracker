@@ -3,7 +3,7 @@
     "Author": "Gearset Inspector",
     "Name": "Gearset Inspector",
     "InternalName": "GearsetInspector",
-    "AssemblyVersion": "1.6.1.0",
+    "AssemblyVersion": "1.6.2.0",
     "Description": "Displays gearset numbers and names beside Armoury Chest item tooltips. Use /gsi to export a single categorized CSV.",
     "ApplicableVersion": "any",
     "RepoUrl": "https://github.com/zeskar16-byte/Gearset-Tracker",
@@ -17,7 +17,7 @@
     "DownloadLinkInstall": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
     "DownloadLinkUpdate": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
     "DownloadLinkTesting": "https://raw.githubusercontent.com/zeskar16-byte/Gearset-Tracker/main/latest.zip",
-    "LastUpdate": 1796083568,
+    "LastUpdate": 1796083946,
     "IsHide": false
   }
 ]
