@@ -42,6 +42,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private bool tooltips = true;
     private bool includeUnowned = true;
     private readonly Dictionary<uint,string> candidateUses = new();
+    private bool singleLinkedOpen, singleLinkedRequested;
+    private string singleLinkedStatus = "";
+    private (string Name, uint Level, string Set, uint Id)[] singleLinkedRows = Array.Empty<(string,uint,string,uint)>();
     private string exportStatus = "";
 
     public Plugin(IDalamudPluginInterface pi, IGameGui gui, IClientState client,
@@ -88,6 +91,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
         if (scanRequested) { scanRequested = false; ScanConsolidation(); }
         if (exportRequested) { exportRequested = false; ExportCsv(); }
+        if (singleLinkedRequested) { singleLinkedRequested = false; ScanSingleLinked(); }
         matches = null;
         if (!tooltips || failed || !client.IsLoggedIn || gui.GameUiHidden ||
             !Visible("ArmouryBoard") || !Visible("ItemDetail")) return;
@@ -123,6 +127,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private void Draw()
     {
         DrawSettings();
+        DrawSingleLinked();
         var rows = matches;
         if (rows == null || snapshotId != gui.HoveredItem || gui.GameUiHidden) return;
         var tip = gui.GetAddonByName<AtkUnitBase>("ItemDetail");
@@ -170,6 +175,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
             
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
+            if (ImGui.Button("Show Single-Linked Gear")) { singleLinkedOpen = true; singleLinkedRequested = true; }
             ImGui.Separator();
             ImGui.TextUnformatted("Ultimate Consolidation");
             ImGui.TextDisabled("Experimental: synced stat caps not verified.");
@@ -248,6 +254,68 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 ImGui.TextWrapped(swapStatus);
                 if (ImGui.Button("OK")) ImGui.CloseCurrentPopup();
                 ImGui.EndPopup();
+            }
+        }
+        ImGui.End();
+    }
+
+    private void ScanSingleLinked()
+    {
+        singleLinkedRows = Array.Empty<(string,uint,string,uint)>();
+        try
+        {
+            if (!client.IsLoggedIn) throw new InvalidOperationException("Log in first.");
+            var module = RaptureGearsetModule.Instance();
+            if (module == null) throw new InvalidOperationException("Gearsets unavailable.");
+            var links = new Dictionary<uint, Dictionary<int,string>>();
+            for (int i = 0; i < 100; i++)
+            {
+                if (!module->IsValidGearset(i)) continue;
+                var set = module->GetGearset(i);
+                if (set == null || (set->Flags & RaptureGearsetModule.GearsetFlag.Exists) == 0) continue;
+                foreach (var item in set->Items)
+                {
+                    if (item.ItemId == 0) continue;
+                    if (!links.TryGetValue(item.ItemId, out var refs))
+                        links[item.ItemId] = refs = new Dictionary<int,string>();
+                    refs[i] = $"#{i+1:D2} {set->NameString}";
+                }
+            }
+            var sheet = data.GetExcelSheet<Item>();
+            singleLinkedRows = links.Where(x => x.Value.Count == 1).Select(x =>
+            {
+                var row = sheet.GetRow(x.Key % 1000000);
+                return (Name: row.Name.ToString() + (x.Key >= 1000000 ? " (HQ)" : ""), Level: row.LevelItem.RowId, Set: x.Value.Values.First(), Id: x.Key);
+            }).OrderBy(x => x.Set).ThenBy(x => x.Name).ToArray();
+            singleLinkedStatus = $"{singleLinkedRows.Length} single-linked item IDs";
+        }
+        catch (Exception ex) { singleLinkedStatus = "Scan failed: " + ex.Message; log.Error(ex, "Single-linked gear scan failed"); }
+    }
+
+    private void DrawSingleLinked()
+    {
+        if (!singleLinkedOpen) return;
+        ImGui.SetNextWindowSize(new Vector2(760,500), ImGuiCond.FirstUseEver);
+        if (ImGui.Begin("Single-Linked Gear", ref singleLinkedOpen))
+        {
+            if (ImGui.Button("Refresh")) singleLinkedRequested = true;
+            ImGui.SameLine();
+            ImGui.TextUnformatted(singleLinkedStatus);
+            ImGui.TextDisabled("Saved item IDs; duplicate physical copies are not distinguished.");
+            if (ImGui.BeginTable("SingleLinkedItems", 3, ImGuiTableFlags.RowBg | ImGuiTableFlags.BordersInnerH))
+            {
+                ImGui.TableSetupColumn("Item");
+                ImGui.TableSetupColumn("iLvl");
+                ImGui.TableSetupColumn("Gearset");
+                ImGui.TableHeadersRow();
+                foreach (var row in singleLinkedRows)
+                {
+                    ImGui.TableNextRow();
+                    ImGui.TableNextColumn(); ImGui.TextWrapped(row.Name);
+                    ImGui.TableNextColumn(); ImGui.TextUnformatted(row.Level.ToString());
+                    ImGui.TableNextColumn(); ImGui.TextWrapped(row.Set);
+                }
+                ImGui.EndTable();
             }
         }
         ImGui.End();
