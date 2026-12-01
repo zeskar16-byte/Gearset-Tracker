@@ -402,9 +402,29 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 }
             }
             if (!found || targets.Count == 0) throw new InvalidOperationException("Gearset assignments changed.");
-            int current = module->CurrentGearsetIndex;
-            if (targets.Any(t => t.Set == current)) throw new InvalidOperationException("Switch away from the affected gearset before replacing.");
-            if (targets.Any(t => t.Slot != sourceSlot)) throw new InvalidOperationException("Different saved equipment slots; cross-slot replacements disabled for testing.");
+            // Gearset records are independent of the currently equipped job.
+            // Only rings may move between different saved equipment slots.
+            var sheet = data.GetExcelSheet<Item>();
+            var oldRow = sheet.GetRow(old % 1000000);
+            var keepRow = sheet.GetRow(keep % 1000000);
+            if (oldRow.EquipSlotCategory.RowId != keepRow.EquipSlotCategory.RowId ||
+                oldRow.ClassJobCategory.RowId != keepRow.ClassJobCategory.RowId ||
+                keepRow.LevelEquip > oldRow.LevelEquip)
+                throw new InvalidOperationException("Replacement equipment compatibility changed.");
+            // Gearset item array: right and left ring slots are 11 and 12.
+            if (targets.Any(t => t.Slot != sourceSlot &&
+                !((t.Slot == 11 || t.Slot == 12) && (sourceSlot == 11 || sourceSlot == 12))))
+                throw new InvalidOperationException("Incompatible saved equipment slots.");
+            bool affectsActive = targets.Any(t => t.Set == module->CurrentGearsetIndex);
+            foreach (var target in targets)
+            {
+                var set = module->GetGearset(target.Set);
+                if (set == null || set->Items[target.Slot].ItemId != old)
+                    throw new InvalidOperationException("Target gearset changed.");
+                foreach (var item in set->Items)
+                    if (item.ItemId != 0 && item.ItemId % 1000000 == keep % 1000000)
+                        throw new InvalidOperationException("Replacement already present in target gearset.");
+            }
             var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "GearsetInspector");
             Directory.CreateDirectory(dir);
             var path = Path.Combine(dir, $"GearsetBackup-{DateTime.Now:yyyyMMdd-HHmmss-fff}.bin");
@@ -436,6 +456,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     throw new InvalidOperationException("Saved slot readback did not match replacement.");
             }
             swapStatus = $"{ItemName(old)} -> {ItemName(keep)}\nUpdated and read back {targets.Count} saved slots; save requested. Backup: {path}. Verify by equipping each affected set.";
+            if (affectsActive) swapStatus += "\nActive gearset saved; currently worn equipment is unchanged. Re-equip the set to apply it; do not overwrite it with Update Gear Set.";
             ScanConsolidation();
             return true;
         }
