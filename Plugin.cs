@@ -33,6 +33,9 @@ public sealed unsafe class Plugin : IDalamudPlugin
     private (uint Old,uint Keep,string Text)? pending, requested;
     private readonly Dictionary<uint,uint> highest = new();
     private readonly Dictionary<uint,bool> selectHighest = new();
+    private (uint Old,uint Keep,string Text)[]? bulkPreview, bulkRequested;
+    private bool showResult;
+    private string resultTitle = "";
     private string swapStatus = "";
     private readonly string[] fights = {"UCOB", "UWU", "TEA", "DSR", "TOP", "FRU", "DMU"};
     private readonly int[] sync = {345,375,475,605,635,735,0};
@@ -63,7 +66,24 @@ public sealed unsafe class Plugin : IDalamudPlugin
 
     private void Update(IFramework _)
     {
-        if (requested is { } change) { requested = null; ApplySwap(change.Old, change.Keep, change.Text); }
+        if (requested is { } change) {
+            requested = null;
+            resultTitle = ApplySwap(change.Old, change.Keep, change.Text) ? "Replacement complete" : "Replacement failed";
+            showResult = true;
+        }
+        if (bulkRequested is { } batch) {
+            bulkRequested = null;
+            int succeeded = 0;
+            var failures = new List<string>();
+            foreach (var change in batch) {
+                if (ApplySwap(change.Old, change.Keep, change.Text)) succeeded++;
+                else { failures.Add(ItemName(change.Old) + ": " + swapStatus); break; }
+            }
+            int skipped = batch.Length - succeeded - failures.Count;
+            swapStatus = $"Completed: {succeeded} | Failed: {failures.Count} | Skipped: {skipped}\n" + string.Join("\n", failures);
+            resultTitle = "Bulk replacement results";
+            showResult = true;
+        }
         if (scanRequested) { scanRequested = false; ScanConsolidation(); }
         if (exportRequested) { exportRequested = false; ExportCsv(); }
         matches = null;
@@ -144,16 +164,23 @@ public sealed unsafe class Plugin : IDalamudPlugin
         if (ImGui.Begin("Gearset Inspector Settings", ref settingsOpen))
         {
             ImGui.Checkbox("Enable gearset tooltips", ref tooltips);
-            ImGui.TextWrapped("Export linked Armoury Chest and equipped gear, plus Stats. Duplicate item IDs may share matches. Stats include nominal materia bonuses (before caps).");
+            
             if (ImGui.Button("Export Armoury Chest CSV")) exportRequested = true;
             ImGui.TextWrapped(exportStatus);
             ImGui.Separator();
-            ImGui.TextUnformatted("Ultimate Consolidation (experimental single replacement)");
-            ImGui.TextWrapped("Item level sync profiles; DMU disabled until configured. Per-stat caps are not yet verified. Results are candidates, not safe-to-discard advice.");
+            ImGui.TextUnformatted("Ultimate Consolidation");
+            ImGui.TextDisabled("Experimental: synced stat caps not verified.");
+            if (ImGui.CollapsingHeader("Sync profiles"))
             for (int i = 0; i < fights.Length; i++) { ImGui.SetNextItemWidth(100); ImGui.InputInt(fights[i] + " item level sync", ref sync[i]); }
             if (ImGui.Button("Scan potential consolidations")) scanRequested = true;
             foreach (var result in consolidation) ImGui.TextWrapped(result);
-            ImGui.TextWrapped(swapStatus);
+            ImGui.SameLine();
+            ImGui.BeginDisabled(swaps.Count == 0 || requested.HasValue || bulkRequested != null);
+            if (ImGui.Button("REPLACE ALL")) {
+                bulkPreview = SelectedSwaps();
+                ImGui.OpenPopup("Confirm bulk replacement");
+            }
+            ImGui.EndDisabled();
             foreach (var group in swaps.GroupBy(s => s.Old))
             {
                 uint old = group.Key;
@@ -178,27 +205,45 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     ImGui.TextWrapped(group.Any(s => s.Keep == best) ? "Held and linked" : "Not available for reassignment");
                     ImGui.EndTable();
                 }
-                ImGui.TextWrapped(selected.Keep != 0 ? selected.Text : held.Text);
+                ImGui.TextWrapped("Affected: " + held.Text);
                 ImGui.BeginDisabled(selected.Keep == 0 || requested.HasValue);
                 if (ImGui.Button("REPLACE", new Vector2(-1,0)))
                 {
                     requested = selected;
                     pending = null;
-                    swapStatus = "Replacement queued: " + selected.Text;
+                    swapStatus = "Replacement queued.";
                 }
-                if (swapStatus.Length > 0) ImGui.TextWrapped(swapStatus);
+
                 ImGui.EndDisabled();
                 ImGui.PopID();
             }
-            if (pending is { } choice)
+            if (ImGui.BeginPopupModal("Confirm bulk replacement"))
             {
-                ImGui.Separator();
-                ImGui.TextWrapped("Warning: this changes saved gearsets. Synced stats are NOT verified. " + choice.Text);
-                if (ImGui.Button("Confirm single replacement")) { requested = choice; pending = null; }
+                var batch = bulkPreview ?? Array.Empty<(uint Old,uint Keep,string Text)>();
+                ImGui.TextWrapped("Review every affected gearset. Synced stat equivalence is not verified. Changes are saved individually; a failure stops the batch.");
+                ImGui.TextUnformatted($"{batch.Length} selected swaps; unavailable or conflicting paths excluded.");
+                if (ImGui.BeginChild("Bulk review", new Vector2(650,260)))
+                    foreach (var s in batch) {
+                        ImGui.TextWrapped(ItemName(s.Old) + " -> " + ItemName(s.Keep));
+                        ImGui.TextWrapped(s.Text);
+                        ImGui.Separator();
+                    }
+                ImGui.EndChild();
+                ImGui.BeginDisabled(batch.Length == 0);
+                if (ImGui.Button("Confirm REPLACE ALL")) { bulkRequested = batch; bulkPreview = null; ImGui.CloseCurrentPopup(); }
+                ImGui.EndDisabled();
                 ImGui.SameLine();
-                if (ImGui.Button("Cancel replacement")) pending = null;
+                if (ImGui.Button("Cancel")) { bulkPreview = null; ImGui.CloseCurrentPopup(); }
+                ImGui.EndPopup();
             }
-            ImGui.TextDisabled("REPLACE ALL disabled in this test release.");
+            if (showResult) { showResult = false; ImGui.OpenPopup("Replacement result"); }
+            if (ImGui.BeginPopupModal("Replacement result"))
+            {
+                ImGui.TextUnformatted(resultTitle);
+                ImGui.TextWrapped(swapStatus);
+                if (ImGui.Button("OK")) ImGui.CloseCurrentPopup();
+                ImGui.EndPopup();
+            }
         }
         ImGui.End();
     }
@@ -279,8 +324,7 @@ public sealed unsafe class Plugin : IDalamudPlugin
                     if (old >= 1000000) for (int j = 0; j < a.BaseParamSpecial.Count; j++) if (a.BaseParamSpecial[j].RowId != 0) pa[a.BaseParamSpecial[j].RowId] = pa.GetValueOrDefault(a.BaseParamSpecial[j].RowId) + a.BaseParamValueSpecial[j];
                     if (keep >= 1000000) for (int j = 0; j < b.BaseParamSpecial.Count; j++) if (b.BaseParamSpecial[j].RowId != 0) pb[b.BaseParamSpecial[j].RowId] = pb.GetValueOrDefault(b.BaseParamSpecial[j].RowId) + b.BaseParamValueSpecial[j];
                     if (!pa.Keys.ToHashSet().SetEquals(pb.Keys)) continue;
-                    string delta = string.Join(", ", new (uint Id,string Name)[]{(27,"Crit"),(44,"Det"),(22,"DH"),(45,"SkS"),(46,"SpS"),(19,"Ten"),(6,"Piety")}.Select(x => $"{x.Name} {pb.GetValueOrDefault(x.Id)-pa.GetValueOrDefault(x.Id):+0;-0;0}"));
-                    swaps.Add((old, keep, $"Candidate: keep {b.Name} (i{b.LevelItem.RowId}), replace {a.Name} (i{a.LevelItem.RowId}). Affected: {string.Join(", ", uses.Select(s => s.Name))}. Raw stat differences before sync: {delta}. Both items sync down; materia ignored. Verify actual synced stats and equip restrictions before replacing."));
+                    swaps.Add((old, keep, string.Join(", ", uses.Select(s => s.Name))));
                 }
             }
             if (swaps.Count == 0) consolidation.Add("No candidates under the conservative preliminary filters.");
@@ -306,7 +350,21 @@ public sealed unsafe class Plugin : IDalamudPlugin
         }
     }
 
-    private void ApplySwap(uint old, uint keep, string expected)
+    private string ItemName(uint id) => data.GetExcelSheet<Item>().GetRow(id % 1000000).Name.ToString();
+
+    private (uint Old,uint Keep,string Text)[] SelectedSwaps()
+    {
+        var sheet = data.GetExcelSheet<Item>();
+        var selected = swaps.GroupBy(s => s.Old).Select(g =>
+            selectHighest.GetValueOrDefault(g.Key)
+                ? g.FirstOrDefault(s => s.Keep == highest.GetValueOrDefault(g.Key))
+                : g.OrderByDescending(s => sheet.GetRow(s.Keep % 1000000).LevelItem.RowId).First())
+            .Where(s => s.Keep != 0).ToArray();
+        var destinations = selected.Select(s => s.Keep).ToHashSet();
+        return selected.Where(s => !destinations.Contains(s.Old)).ToArray();
+    }
+
+    private bool ApplySwap(uint old, uint keep, string expected)
     {
         try
         {
@@ -369,10 +427,11 @@ public sealed unsafe class Plugin : IDalamudPlugin
                 if (saved == null || saved->Items[target.Slot].ItemId != keep)
                     throw new InvalidOperationException("Saved slot readback did not match replacement.");
             }
-            swapStatus = $"Updated and read back {targets.Count} saved slots; save requested. Backup: {path}. Verify by equipping each affected set.";
+            swapStatus = $"{ItemName(old)} -> {ItemName(keep)}\nUpdated and read back {targets.Count} saved slots; save requested. Backup: {path}. Verify by equipping each affected set.";
             ScanConsolidation();
+            return true;
         }
-        catch (Exception ex) { swapStatus = "Replacement error: " + ex.Message; log.Error(ex, "Replacement failed"); }
+        catch (Exception ex) { swapStatus = "Replacement error: " + ex.Message; log.Error(ex, "Replacement failed"); return false; }
     }
 
     private void ExportCsv()
